@@ -1,0 +1,191 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Vouch Manage
+
+on:
+  issue_comment:
+    types:
+      - created
+
+# Serialize updates to .github/VOUCHED.td so concurrent commands do not hit SHA conflicts.
+concurrency:
+  group: vouch-manage
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  manage:
+    name: Manage Vouched Contributors
+    if: |
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+      (startsWith(github.event.comment.body, '/vouch') ||
+       startsWith(github.event.comment.body, '/unvouch') ||
+       startsWith(github.event.comment.body, '/denounce'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const VOUCHED_PATH = '.github/VOUCHED.td';
+            const ALLOWED_ROLES = new Set(['admin', 'maintain', 'write', 'triage']);
+            const repo = context.repo;
+            const issueNumber = context.payload.issue.number;
+            const actor = context.payload.comment.user?.login;
+            if (!actor) return;
+
+            const body = context.payload.comment.body || '';
+            const firstLine = body.split(/\r?\n/)[0].trim();
+            const match = firstLine.match(
+              /^\/(vouch|unvouch|denounce)(?:\s+@([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?))?(?:\s+(.*))?$/
+            );
+            if (!match) return;
+
+            const command = match[1];
+            const { data: perm } = await github.rest.repos.getCollaboratorPermissionLevel({
+              ...repo,
+              username: actor,
+            });
+            const hasRole =
+              ALLOWED_ROLES.has(perm.role_name) || ['admin', 'write'].includes(perm.permission);
+            if (!hasRole) return;
+
+            const target = match[2] || context.payload.issue.user?.login;
+            const reason = (match[3] || '').replace(/\s+/g, ' ').trim();
+            if (!target) return;
+
+            if (command === 'denounce') {
+              const { data: targetPerm } = await github.rest.repos.getCollaboratorPermissionLevel({
+                ...repo,
+                username: target,
+              });
+              const targetIsMaintainer =
+                ALLOWED_ROLES.has(targetPerm.role_name) ||
+                ['admin', 'write'].includes(targetPerm.permission);
+              if (targetIsMaintainer) {
+                await github.rest.issues.createComment({
+                  ...repo,
+                  issue_number: issueNumber,
+                  body: `Refusing to denounce \`@${target}\` because they are a repository maintainer or collaborator.`,
+                });
+                return;
+              }
+            }
+
+            const file = await github.rest.repos.getContent({
+              ...repo,
+              path: VOUCHED_PATH,
+            });
+            const original = Buffer.from(file.data.content, 'base64').toString('utf8');
+
+            const rawLines = original.replace(/\r\n/g, '\n').split('\n');
+            while (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') {
+              rawLines.pop();
+            }
+
+            let headerEnd = 0;
+            while (headerEnd < rawLines.length) {
+              const trimmed = rawLines[headerEnd].trim();
+              if (trimmed === '' || trimmed.startsWith('#')) {
+                headerEnd += 1;
+              } else {
+                break;
+              }
+            }
+
+            const headerLines = rawLines.slice(0, headerEnd);
+            const parseEntry = (line) => {
+              const token = line.trim().split(/\s+/)[0];
+              const handle = token.startsWith('-') ? token.slice(1) : token;
+              const colonIdx = handle.indexOf(':');
+              if (colonIdx !== -1) {
+                const platform = handle.slice(0, colonIdx).toLowerCase();
+                const user = handle.slice(colonIdx + 1).toLowerCase();
+                return {
+                  isGitHub: platform === 'github',
+                  normalizedUser: user,
+                  sortKey: platform === 'github' ? user : handle.toLowerCase(),
+                };
+              }
+              return {
+                isGitHub: true,
+                normalizedUser: handle.toLowerCase(),
+                sortKey: handle.toLowerCase(),
+              };
+            };
+
+            const targetLower = target.toLowerCase();
+            const entries = rawLines
+              .slice(headerEnd)
+              .filter((line) => line.trim() && !line.trim().startsWith('#'))
+              .filter((line) => {
+                const parsed = parseEntry(line);
+                return !(parsed.isGitHub && parsed.normalizedUser === targetLower);
+              });
+
+            if (command === 'vouch') {
+              entries.push(reason ? `${target} ${reason}` : target);
+            } else if (command === 'denounce') {
+              entries.push(reason ? `-${target} ${reason}` : `-${target}`);
+            }
+
+            entries.sort((a, b) => {
+              const ka = parseEntry(a).sortKey;
+              const kb = parseEntry(b).sortKey;
+              return ka < kb ? -1 : ka > kb ? 1 : a.localeCompare(b);
+            });
+
+            const updated = [...headerLines, ...entries].join('\n') + '\n';
+            if (updated === original) {
+              await github.rest.issues.createComment({
+                ...repo,
+                issue_number: issueNumber,
+                body: `No change needed in \`${VOUCHED_PATH}\` for \`@${target}\`.`,
+              });
+              return;
+            }
+
+            // Note: [skip ci] avoids triggering CI runs on main. If repository rulesets
+            // disallow direct commits to main (or to avoid commit mail noise), VOUCHED.td
+            // can instead be stored in a dedicated branch/repo or updated via pull request.
+            const verb = command === 'vouch' ? 'Vouch' : command === 'denounce' ? 'Denounce' : 'Unvouch';
+            await github.rest.repos.createOrUpdateFileContents({
+              ...repo,
+              path: VOUCHED_PATH,
+              message: `MINOR: [CI] ${verb} @${target} [skip ci]\n\nTriggered by ${context.payload.comment.html_url}`,
+              content: Buffer.from(updated, 'utf8').toString('base64'),
+              sha: file.data.sha,
+            });
+
+            const confirmation =
+              command === 'vouch'
+                ? `Vouched \`@${target}\` in \`${VOUCHED_PATH}\`.`
+                : command === 'denounce'
+                  ? `Denounced \`@${target}\` in \`${VOUCHED_PATH}\`.`
+                  : `Removed \`@${target}\` from \`${VOUCHED_PATH}\`.`;
+
+            await github.rest.issues.createComment({
+              ...repo,
+              issue_number: issueNumber,
+              body: confirmation,
+            });

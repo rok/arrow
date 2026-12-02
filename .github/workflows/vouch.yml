@@ -1,0 +1,125 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: PR Vouch Check
+
+# Runs on a schedule rather than pull_request_target to follow ASF GitHub Actions
+# security guidance while still having write permission to close unvouched PRs.
+on:
+  schedule:
+    - cron: "15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Close Unvouched PRs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const VOUCHED_PATH = '.github/VOUCHED.td';
+            const MAINTAINERS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+            const EXEMPT_USERS = new Set(['dependabot[bot]', 'github-actions[bot]']);
+            const LOOKBACK_MS = 24 * 60 * 60 * 1000;
+            const now = Date.now();
+            const repo = context.repo;
+
+            const file = await github.rest.repos.getContent({
+              ...repo,
+              path: VOUCHED_PATH,
+            });
+            const raw = Buffer.from(file.data.content, 'base64').toString('utf8');
+
+            const vouched = new Set();
+            const denounced = new Set();
+            for (const rawLine of raw.split(/\r?\n/)) {
+              const line = rawLine.trim();
+              if (!line || line.startsWith('#')) continue;
+              const token = line.split(/\s+/)[0];
+              const isDenounced = token.startsWith('-');
+              const handle = isDenounced ? token.slice(1) : token;
+              let username = handle;
+              const colonIdx = handle.indexOf(':');
+              if (colonIdx !== -1) {
+                const platform = handle.slice(0, colonIdx).toLowerCase();
+                if (platform !== 'github') continue;
+                username = handle.slice(colonIdx + 1);
+              }
+              if (!username) continue;
+              const normalized = username.toLowerCase();
+              if (isDenounced) {
+                denounced.add(normalized);
+              } else {
+                vouched.add(normalized);
+              }
+            }
+
+            let done = false;
+            for await (const { data: prs } of github.paginate.iterator(
+              github.rest.pulls.list,
+              { ...repo, state: 'open', sort: 'created', direction: 'desc', per_page: 100 }
+            )) {
+              for (const pr of prs) {
+                if (now - Date.parse(pr.created_at) > LOOKBACK_MS) {
+                  done = true;
+                  break;
+                }
+                const login = pr.user?.login;
+                if (!login || EXEMPT_USERS.has(login) || MAINTAINERS.has(pr.author_association)) {
+                  continue;
+                }
+
+                const normalized = login.toLowerCase();
+                const isDenounced = denounced.has(normalized);
+                if (!isDenounced && (pr.author_association === 'CONTRIBUTOR' || vouched.has(normalized))) {
+                  continue;
+                }
+
+                const body = isDenounced
+                  ? 'This pull request has been automatically closed because the author is not currently eligible to open pull requests in this repository.'
+                  : [
+                      'Thank you for your interest in contributing to Apache Arrow! This pull request has been automatically closed because Apache Arrow requires first-time contributors to be vouched before opening a pull request.',
+                      '',
+                      'To get vouched:',
+                      '1. Discuss the bug or proposed change on the linked GitHub issue (or on the [dev@arrow.apache.org](https://lists.apache.org/list.html?dev@arrow.apache.org) mailing list for larger proposals).',
+                      '2. Once a committer or collaborator vouches for you (by commenting `/vouch` on the issue), you will be able to open pull requests in this repository.',
+                      '',
+                      'Please do not `@`-mention individual maintainers to request a vouch or review.',
+                    ].join('\n');
+
+                await github.rest.issues.createComment({
+                  ...repo,
+                  issue_number: pr.number,
+                  body,
+                });
+                await github.rest.pulls.update({
+                  ...repo,
+                  pull_number: pr.number,
+                  state: 'closed',
+                });
+              }
+              if (done) break;
+            }
